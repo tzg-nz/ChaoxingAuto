@@ -56,13 +56,11 @@ class ChaoXing:
 
     # 答题模型链（按优先级，连续 3 次请求失败自动降级到下一个）。
     # 每项：model 调用名 / url OpenAI 兼容接口 / key 密钥；key 留空的项自动跳过。
-    # 全部走免费档：硅基流动 Xing4.0-29B（¥0，免费名单会换代，以官方价格页为准）
-    # 优先，Agnes 3.0 兜底（免费但账号偶发风控 403）
     LLM_MODELS = [
         {
-            "model": "XingChenAGI/Xing4.0-29B",
+            "model": "XingChenAGI/Xing4.1-Preview",
             "url": "https://api.siliconflow.cn/v1/chat/completions",
-            "key": "sk-umvyxirabusphyjgbuvadwzxvbwznrtzrwzrsylqlcybulfe",
+            "key": "sk-ejprrbkqfungmhpfnqnkyfpsvxtwlimxhnyyuvaudsrsrmzx",
         },
         {
             "model": "agnes-3.0-flash",
