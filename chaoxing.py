@@ -1772,9 +1772,19 @@ class ChaoXing:
                 print("❌📝%s 拉题面失败: %s" % (title, html[:150]))
                 ok_list.append(False)
                 continue
-            # 已批阅页也渲染 TiMu 题面（带 marking_dui/marking_cuo 对错标记），直接提交会被拒，
-            # 这里前置检测：调 retest 重置后重新拉作答页，不浪费一轮作答
+            # 已批阅页也渲染 TiMu 题面（带 marking_dui/marking_cuo 对错标记），直接提交会被拒。
+            # 默认模式（不追满分）视为已完成直接跳过，不再重做（重做没意义，白白再答一遍）；
+            # 满分模式才调 retest 重置后重新拉作答页刷分
             if "marking_dui" in html or "marking_cuo" in html or "Finalresult" in html:
+                if not full_score:
+                    # 已批阅只代表提交过，任务点是否完成以服务端为准（交给章节末
+                    # refresh 校正）；本地不再 +1，也不重做
+                    print(
+                        "📝%s 检测到已批阅，跳过作答（任务点完成状态以服务端为准）"
+                        % title
+                    )
+                    ok_list.append(False)
+                    continue
                 print("📝%s 检测到已批阅，自动重做" % title)
                 if not self.__redo_quiz(page_url):
                     ok_list.append(False)
@@ -1836,6 +1846,8 @@ class ChaoXing:
         correct = {}  # qid → 已判对的答案
         all_right = False
         submitted_ok = False  # 默认模式：提交一次即收工，不追求满分
+        already_done = False  # 已批阅（此前已提交过）：视为完成，不再碰
+        fail_reason = ""  # 默认模式下提交失败的原因（不重做）
         for rnd in range(1, self.QUIZ_MAX_ROUNDS + 1):
             # 轮次标题只在满分模式下显示：默认提交一次即收工永远只有一轮，
             # 打「第 1/3 轮」会让用户误以为要跑 3 轮
@@ -1884,17 +1896,40 @@ class ChaoXing:
                 submitted_ok = True
                 break
             result = self.__grade_quiz(page_url, questions, res)
+            if result is not None and not result:
+                # 提交成功（status=True 拿到批阅页）但页面没有任何对错标记：
+                # 卷子还在批阅中、暂未出分。以前这里 result or None 会当提交失败，
+                # 默认模式误报「提交失败（success!）」并重做。批阅中无从判分，
+                # 重做也没意义——直接按已提交收工，任务点以服务端为准
+                print("📝 批阅中暂未出分：提交成功，本测验收工（任务点以服务端为准）")
+                submitted_ok = True
+                break
             if result is None:
-                # 作业提交一次即被批阅锁定，重复提交被拒：调重做接口重置后拉新题面继续
-                if (
-                    not dry_run
-                    and res
-                    and not res.get("status")
-                    and "已批阅" in (res.get("msg") or "")
-                    and fetch_page is not None
-                ):
-                    if self.__redo_quiz(page_url):
+                msg = (res or {}).get("msg") or ""
+                if res and not res.get("status") and "已批阅" in msg:
+                    # 已批阅：这份测验此前已提交并被批阅，服务端不再接收新提交。
+                    # 默认模式直接视为完成（不要为已做完的卷子重做 3 轮再报失败）；
+                    # 满分模式仍尝试 reset 重做刷分
+                    if not full_score:
+                        print(
+                            "📝 该测验已批阅（此前已提交），跳过"
+                            "（任务点完成状态以服务端为准）"
+                        )
+                        already_done = True
+                        break
+                    if fetch_page is not None and self.__redo_quiz(page_url):
                         html, page_url, questions = fetch_page()
+                        continue
+                    print(
+                        "📝 已批阅且重做失败，跳过（任务点完成状态以服务端为准）"
+                    )
+                    already_done = True
+                    break
+                if not full_score:
+                    # 默认模式提交一次即收工：提交失败不再重做（以前这里无条件
+                    # continue，会白跑 QUIZ_MAX_ROUNDS 轮，最后报「连续3轮失败」）
+                    fail_reason = "提交失败（%s）" % (msg or "无响应")
+                    break
                 continue
             for q in questions:
                 qid = q["qid"]
@@ -1940,16 +1975,21 @@ class ChaoXing:
                 "📝 已提交（默认不追求满分%s），本轮作答完成"
                 % ("，简答题留空待老师批阅" if has_short else "")
             )
-            # 实时任务点：作业已提交，按完成计
+            # 实时任务点：提交成功才 +1（任务点完成才算真的完成）
             self.__bump_pts()
+        elif already_done:
+            print("📝 已批阅（此前已提交），跳过（任务点完成状态以服务端为准）")
+        elif fail_reason:
+            print("❌ 本测验未完成：%s" % fail_reason)
         elif not all_right:
             print("❌ 连续 %d 轮作答均未全部答对，本测验失败" % self.QUIZ_MAX_ROUNDS)
-        if not submitted_ok:
+        if not (submitted_ok or already_done) and not fail_reason:
             # 默认不追求满分的提交即走不落盘报告（这种场景错题详情无复盘价值；
             # 全对时报告内部也会自动跳过，实际只有 full_score 重做仍失败才写）
             self.__report_quiz_result(
                 questions, correct, wrong_hist, chapter_name, last_prompt
             )
+        # 已批阅只跳过不重做，任务点是否完成以服务端（章节树）为准，不计入本轮完成
         return all_right or submitted_ok
 
     # 25.2、按用户格式输出题目（题干带题号，选项一行一个；判断题显示 A=对 B=错）
@@ -1987,8 +2027,15 @@ class ChaoXing:
     # 批阅页地址在提交响应的 url 字段里（带 submit=true 服务端才渲染成批阅版；原作答页拉不到对错标记）
     # 批阅渲染可能有延迟，没拉齐全部对错标记就等 1 秒重拉，最多 3 次
     def __grade_quiz(self, page_url, questions, submit_res):
-        if not submit_res or not submit_res.get("status"):
-            print("❌📝 提交未成功: %s" % (submit_res or {}).get("msg", "无响应"))
+        if not submit_res:
+            print("❌📝 提交未成功: 无响应")
+            return None
+        # 部分接口成功也返回 status:false（msg=success!），所以 status 为假但
+        # msg 明确成功时仍按提交成功继续判分（真实失败如「已批阅」不会命中这里）
+        if not submit_res.get("status") and not re.search(
+            r"success|成功", str(submit_res.get("msg") or ""), re.I
+        ):
+            print("❌📝 提交未成功: %s" % (submit_res.get("msg") or "无响应"))
             return None
         grade_url = urljoin(
             "https://mooc1.chaoxing.com/", submit_res.get("url") or page_url
@@ -2021,6 +2068,11 @@ class ChaoXing:
                 break
             time.sleep(1)
         score_el = soup.select_one(".Finalresult i")
+        if not result:
+            # 一个对错标记都没有：卷子还在批阅中、暂未出分——不是提交失败，
+            # 也不能把全部题按错题处理（以前这行会打「未判定N题按错题处理」误导）
+            print("📝 批阅: 批阅中暂未出分（共 %d 题，等批阅后再看）" % len(questions))
+            return {}
         n_true = sum(1 for v in result.values() if v)
         n_false = sum(1 for v in result.values() if v is False)
         # 批阅页可能漏渲染个别题的对错标记（实测多选题常缺）：未判定 = 总题数 - 已判数；
@@ -2042,7 +2094,7 @@ class ChaoXing:
                 undet,
             )
         )
-        return result or None
+        return result
 
     # 25.4.1、重做：作业被批阅锁定后重置为可重做状态，返回新作答页地址（题目/enc 不变）。
     # 新版作业页（isNewCeyan）没有 retest 按钮，重做入口是页面 reediter() 直接重开作答页
