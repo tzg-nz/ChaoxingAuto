@@ -58,9 +58,9 @@ class ChaoXing:
     # 每项：model 调用名 / url OpenAI 兼容接口 / key 密钥；key 留空的项自动跳过。
     LLM_MODELS = [
         {
-            "model": "XingChenAGI/Xing4.1-Preview",
+            "model": "Qwen/Qwen2.5-7B-Instruct",
             "url": "https://api.siliconflow.cn/v1/chat/completions",
-            "key": "sk-ejprrbkqfungmhpfnqnkyfpsvxtwlimxhnyyuvaudsrsrmzx",
+            "key": "pk-bthcnfkzbhgmdgpeuuedusegrsgctxpqhvefaatndhvmagwk",
         },
         {
             "model": "agnes-3.0-flash",
@@ -3172,10 +3172,14 @@ class ChaoXing:
                     if picked:
                         print("   🔒 模型未识别，按题型保底作答")
                 # 提交值：显示字母映射回 data，按显示序（=页面 DOM 序）拼接，
-                # 与页面 addChoice 的拼接行为一致
+                # 与页面 addChoice 的拼接行为一致；多选题页面 addMultipleChoice
+                # 在 randomOptions=true 时会用 sortMultiAnswer 把拼接结果按字符
+                # 排序（不按它的顺序交，服务端直接回「作业提交失败」）
                 val = "".join(
                     q["datamap"][dl] for dl in sorted(picked) if dl in q["datamap"]
                 )
+                if q["wtype"] == "1":
+                    val = "".join(sorted(val))
                 extra["answer" + q["qid"]] = val
                 print("   答案：%s" % self.__fmt_answer(picked))
             elif q["wtype"] == "2":
