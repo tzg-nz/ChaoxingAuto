@@ -60,7 +60,7 @@ class ChaoXing:
         {
             "model": "Qwen/Qwen2.5-7B-Instruct",
             "url": "https://api.siliconflow.cn/v1/chat/completions",
-            "key": "pk-bthcnfkzbhgmdgpeuuedusegrsgctxpqhvefaatndhvmagwk",
+            "key": "pk-bthcnfkzbhgmdgpeuuedusegrsgctxpqhvefaatndhvmagwk", #我账号就1毛就别拿这个密钥搁那白嫖了吧，白嫖两次了都，你花完欠费会让想用的人用不了知道不，别恶心人
         },
         {
             "model": "agnes-3.0-flash",
