@@ -46,6 +46,7 @@ AttributeError: 'NoneType' object has no attribute 'get'
 - **章节测验**：客观题 LLM 自动答题；简答/填空类主观题留空直接交卷，不阻塞流程
 - **考试**：自动作答、自动交卷；试卷的字体反爬（常用字置换）已接入解密，逐题解码后再作答；全流程只自动考**没做过**的考试，做过的一律不碰；要重考用 `exam_id` 点名（考过的直接走重考入口）或 `mode='exam'` 批量（考过不满分的直接刷分）
 - **作业**：`mode='homework'` 单独跑（不进全刷）或 `homework_id` 点名单份（作业地址里 `workId=` 后那串数字，也可直接传作业名；已完成的照做）。逐题作答后**自动提交**；支持单选/多选/判断/填空，填空题由大模型作答（答案按 `##答案##` 格式解析，多空一空一对）。滑块缺口识别为内置模块 `slider_gap.py`（算法源自开源项目 <a href='https://github.com/tzg-nz/SliderCaptchaOcr'>SliderCaptchaOcr</a>，已内化不依赖外部项目）
+- **已结束课程补考**：`get_over_courses()` 列出已结束的课程，`do_over_exam()` 补考其中的待做考试——课程结课后章节刷不了，但考试截止时间可能更晚，仍可作答交卷
 - **风控自愈**：触发 9010 验证码风控时自动识别过码，无需人工干预
 - **网络自愈**：长挂机心跳撞上被回收的 keep-alive 连接自动重发，单章节异常不中断整体流程
 
@@ -116,12 +117,36 @@ ChaoXing.do_over_exam('账号', '密码', 1, no_submit=True) # 同上但只作�
 | `'exam'` | 只跑考试，可配 `exam_id` 指定单场（传了 exam_id 时其他模式也会自动切到这里；做过的考试会直接重考） |
 | `'homework'` | 只跑课程作业：逐题作答后**自动提交**（含填空题，大模型作答；不进全刷，仅单独传此模式才跑，或用 `homework_id` 点名单份） |
 
-**progress() / courses() / 已结束课程**
+**courses()：列出全部课程**
 
-- `courses(username, password)`：列出账号下全部课程，行首序号即 `main()` 的 index；同时返回 `[(序号, 课程名), ...]` 供代码内使用
-- `progress(username, password, index)`：默认列章节名 + 作业名（作业不带完成度状态，快速看结构）；传 `show_details=True` 输出章节完成状态、任务点总进度、作业完成度列表（每份 `✅/❌ [workId] 名称（未交/已完成）`）和考试列表（`main()` 开头固定用这种详细输出），像[xxxxxx]这个里面是关于章节/作业/考试id可传参给main用于单独刷
-- `get_over_courses(username, password)`：列出账号下**已结束**的课程（课程页带「课程已结束」标签的卡片），行首序号即 `do_over_exam` 的 index，同时返回 `[(序号, 课程名), ...]`。已结束课程不占 `courses()` 的序号，章节树为空（视频/图文/作业刷不了）
-- `do_over_exam(username, password, index, no_submit=False)`：考已结束课程第 `index` 门的考试。已结束课程只能考不能刷，进入课程后拉考试列表，只做**待做**的考试（已完成/批阅中/未开始跳过，不消耗重考次数）；`no_submit=True` 只作答保存不交卷。**注意考试截止时间可能晚于结课时间**（例如课程 12-15 结束但考试截止 12-20），所以结课后仍有机会补考
+`courses(username, password)` 登录后列出账号下所有**进行中**的课程，行首序号就是 `main()` 的 `index`，指定刷哪门课时直接抄。同时返回 `[(序号, 课程名), ...]` 供代码内使用。
+
+**progress()：查看某门课的进度**
+
+`progress(username, password, index)` 有两种输出：
+
+- 默认（简版）：只列章节名 + 作业名，作业只列有什么、不带完成度状态，用于快速看课程结构
+- `show_details=True`（详细版）：章节完成状态（`✅` / `❌ 差 N 个任务点`）、任务点总进度条、作业完成度列表（每份 `✅/❌ [workId] 名称（未交/已完成）`）、考试列表——`main()` 开头固定用这种详细输出
+
+输出行首方括号里的 `[xxxxxx]` 是章节/作业/考试 id，可以直接传给 `main()` 用于单独刷某一章、某份作业或某场考试。
+
+**get_over_courses()：列出已结束的课程**
+
+`get_over_courses(username, password)` 列出账号下**已结束**的课程（网页课程页上带「课程已结束」标签的卡片），行首序号是 `do_over_exam` 的 `index`，同时返回 `[(序号, 课程名), ...]`。
+
+已结束课程的特点：
+
+- 不占 `courses()` 的序号，正常刷课不会碰到它们
+- 章节树已被服务端清空：视频、图文、作业都刷不了
+- **考试入口仍然可用**：考试截止时间可能晚于结课时间（例如课程 12-15 结束、考试 12-20 截止），结课后仍有补考机会
+
+**do_over_exam()：考已结束课程的考试**
+
+`do_over_exam(username, password, index, no_submit=False)` 专门补结课后的考试，`index` 用 `get_over_courses()` 的行首序号：
+
+- 进入课程拿参数 → 拉考试列表 → 逐场作答并交卷
+- 只做**待做**的考试；已完成、批阅中、未开始的一律跳过（不消耗重考次数）
+- `no_submit=True` 只作答保存不交卷，答案留在服务端，可自行检查后手动交
 
 ## 答题策略
 
@@ -170,7 +195,7 @@ ChaoXing.do_over_exam('账号', '密码', 1, no_submit=True) # 同上但只作�
 - **错题报告什么时候生成？** 仅在 `full_score=True` 且 3 轮重做后客观题仍未全对时写入；默认模式提交即收工，不落盘报告。
 - **考试日志什么时候生成？** `save_log=True` 且该场没考满分（或批阅中未出分）时写入 `考试答题日志/`。
 - **触发验证码风控怎么办？** 脚本自动识别并提交验证码后继续，无需人工处理。
-- **模型采用？** 答题模型为硅基流动 `XingChenAGI/Xing4.1-Preview`（免费）首选，连续失败自动降级 `agnes-3.0-flash`；模型链在 chaoxing.py 顶部 `LLM_MODELS` 处可自行增删。由于使用的人逐渐增多，所有人公用一个API key会常403，这边建议自己去<a href='https://cloud.siliconflow.cn/'>硅基流动</a>或者<a href='https://platform.agnes-ai.com/'>agens</a>官网自己配一个key。
+- **模型采用？** 答题模型为硅基流动 `Qwen/Qwen2.5-7B-Instruct` 首选，连续失败自动降级 `agnes-3.0-flash`；模型链在 chaoxing.py 顶部 `LLM_MODELS` 处可自行增删。由于使用的人逐渐增多，所有人公用一个API key会常403，这边建议自己去<a href='https://cloud.siliconflow.cn/'>硅基流动</a>或者<a href='https://platform.agnes-ai.com/'>agens</a>官网自己配一个key。
 - **答题期间可以登录账号吗？** 可以，并且考试测验的时候一样可以进入，但是建议不要一直进入停留，不进去是最好。
 
 ## 文件结构
