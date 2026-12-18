@@ -85,6 +85,9 @@ ChaoXing.main('账号', '密码', 1, full_score=True)       # 测验争取满分
 ChaoXing.main('账号', '密码', 1, mode='homework')       # 只跑作业（作答并提交）
 ChaoXing.main('账号', '密码', 1, homework_id='57832274') # 只做这一份作业（workId 或作业名）
 ChaoXing.main('账号', '密码', 1, no_submit=True)        # 考试不交卷/作业只暂存，自行检查后手动交
+ChaoXing.get_over_courses('账号', '密码')                # 列出已结束的课程（返回 [(序号, 课程名)]）
+ChaoXing.do_over_exam('账号', '密码', 1)                 # 考已结束课程第 1 门的待做考试
+ChaoXing.do_over_exam('账号', '密码', 1, no_submit=True) # 同上但只作答保存不交卷
 ```
 
 **main() 参数详解**
@@ -113,10 +116,12 @@ ChaoXing.main('账号', '密码', 1, no_submit=True)        # 考试不交卷/�
 | `'exam'` | 只跑考试，可配 `exam_id` 指定单场（传了 exam_id 时其他模式也会自动切到这里；做过的考试会直接重考） |
 | `'homework'` | 只跑课程作业：逐题作答后**自动提交**（含填空题，大模型作答；不进全刷，仅单独传此模式才跑，或用 `homework_id` 点名单份） |
 
-**progress() / courses()**
+**progress() / courses() / 已结束课程**
 
 - `courses(username, password)`：列出账号下全部课程，行首序号即 `main()` 的 index；同时返回 `[(序号, 课程名), ...]` 供代码内使用
 - `progress(username, password, index)`：默认列章节名 + 作业名（作业不带完成度状态，快速看结构）；传 `show_details=True` 输出章节完成状态、任务点总进度、作业完成度列表（每份 `✅/❌ [workId] 名称（未交/已完成）`）和考试列表（`main()` 开头固定用这种详细输出），像[xxxxxx]这个里面是关于章节/作业/考试id可传参给main用于单独刷
+- `get_over_courses(username, password)`：列出账号下**已结束**的课程（课程页带「课程已结束」标签的卡片），行首序号即 `do_over_exam` 的 index，同时返回 `[(序号, 课程名), ...]`。已结束课程不占 `courses()` 的序号，章节树为空（视频/图文/作业刷不了）
+- `do_over_exam(username, password, index, no_submit=False)`：考已结束课程第 `index` 门的考试。已结束课程只能考不能刷，进入课程后拉考试列表，只做**待做**的考试（已完成/批阅中/未开始跳过，不消耗重考次数）；`no_submit=True` 只作答保存不交卷。**注意考试截止时间可能晚于结课时间**（例如课程 12-15 结束但考试截止 12-20），所以结课后仍有机会补考
 
 ## 答题策略
 

@@ -272,8 +272,11 @@ class ChaoXing:
         )
         return response
 
-    # 4、获取课程列表
-    def get_course_list(self):
+    # 4.0、课程列表数据接口：POST 拿课程卡片 HTML，返回 (meta_response, response)。
+    # 课程页有两种服务端渲染：mooc2-ans（有 #myLearn 这套隐藏域）和
+    # mooc1-2「学生端」（没有这些元素）。缺元素时按默认值提交同样能拿到全部课程
+    # （实测），逐个兜底，不再 .get 直接崩。get_course_list 与已结束课程共用
+    def __post_course_list_page(self):
         course_list_url = (
             "https://mooc2-ans.chaoxing.com/mooc2-ans/visit/courselistdata"
         )
@@ -290,9 +293,6 @@ class ChaoXing:
         meta_response = self.__get_course_list_meta()
         soup = BeautifulSoup(meta_response.content, "html.parser")
 
-        # 课程页有两种服务端渲染：mooc2-ans（有 #myLearn 这套隐藏域）和
-        # mooc1-2「学生端」（没有这些元素）。缺元素时按下面的默认值提交同样
-        # 能拿到全部课程（实测），逐个兜底，不再 .get 直接崩
         def meta_val(selector, attr, default=None):
             el = soup.select_one(selector)
             if el is None:
@@ -323,6 +323,11 @@ class ChaoXing:
         response = self.session.post(
             course_list_url, headers=course_list_headers, data=data
         )
+        return meta_response, response
+
+    # 4、获取课程列表
+    def get_course_list(self):
+        meta_response, response = self.__post_course_list_page()
         post_soup = BeautifulSoup(response.content, "html.parser")
         course_list_origin = post_soup.select("#stuNormalCourseListDiv > div")
         for item in course_list_origin:
@@ -372,6 +377,94 @@ class ChaoXing:
             if len(title) > len(found.get(key, ("", ""))[0]):
                 found[key] = (title, href)
         return list(found.values())
+
+    # 4.1.5、解析「已结束」课程卡片：div.course 里带 a.not-open-tip（文本「课程已结束」）的。
+    # 卡片 id 形如 c_<courseid>，课程名/入口在 .course-info .inlineBlock a，
+    # 链接自带 courseid/clazzid/cpi；已结束课程章节树为空但隐藏域与考试入口仍在
+    def __get_over_course_cards(self):
+        _, response = self.__post_course_list_page()
+        post_soup = BeautifulSoup(response.content, "html.parser")
+        cards = []
+        for card in post_soup.select("div.course"):
+            if card.select_one("a.not-open-tip") is None:
+                continue
+            name_a = card.select_one(".course-info .inlineBlock a")
+            if name_a is None:
+                continue
+            href = name_a.get("href") or ""
+            cid = re.search(r"[?&]courseid=(\d+)", href, re.I)
+            clz = re.search(r"[?&]clazzid=(\d+)", href, re.I)
+            if not (cid and clz):
+                continue
+            cpi_m = re.search(r"[?&]cpi=(\d+)", href, re.I)
+            cards.append(
+                {
+                    "name": re.sub(r"\s+", " ", name_a.get_text(" ", strip=True)),
+                    "courseid": cid.group(1),
+                    "clazzid": clz.group(1),
+                    "cpi": cpi_m.group(1) if cpi_m else "",
+                }
+            )
+        return cards
+
+    # 4.1.6、进入已结束课程：拉章节页拿隐藏域，设置考试链路需要的全部字段。
+    # 已结束课程章节树为空、get_capter_list 拿不到东西，但 courseid/clazzid/cpi/enc、
+    # examenc、heardut、t、openc 都还在页面上（实测），照 get_course 的取值方式兜底
+    def __enter_over_course(self, card):
+        r = self.__risky_req(
+            "GET",
+            "https://mooc1.chaoxing.com/visit/stucoursemiddle",
+            params={
+                "courseid": card["courseid"],
+                "clazzid": card["clazzid"],
+                "cpi": card["cpi"],
+                "ismooc2": 1,
+                "v": 2,
+            },
+            headers={"Referer": "https://mooc2-ans.chaoxing.com/"},
+        )
+        soup = BeautifulSoup(r.text, "html.parser")
+
+        def hidden(*names):
+            for el in soup.find_all("input"):
+                if (el.get("id") or "").lower() in names:
+                    value = el.get("value")
+                    if value not in (None, ""):
+                        return value
+            return None
+
+        url_query = {}
+        for u in (getattr(r.request, "url", "") or "", r.url):
+            for key, value in parse_qsl(urlparse(u).query):
+                if value:
+                    url_query.setdefault(key, value)
+
+        def pick(hidden_names, query_names, default=None):
+            return (
+                hidden(*hidden_names)
+                or next((url_query[k] for k in query_names if url_query.get(k)), None)
+                or default
+            )
+
+        self.course_name = card["name"]
+        self.courseid = card["courseid"]
+        self.clazzid = card["clazzid"]
+        self.cpi = card["cpi"]
+        ut = pick(("heardut",), ("ut",), "s")
+        t = pick(("t",), ("t",), str(int(time.time() * 1000)))
+        enc = pick(("enc",), ("enc",), "")
+        self.enc = pick(("oldenc",), ("enc",), enc)
+        self.openc = hidden("openc") or ""
+        self.exam_enc = hidden("examenc") or ""
+        self._stu_params = {
+            "courseid": self.courseid,
+            "clazzid": self.clazzid,
+            "cpi": self.cpi,
+            "ut": ut,
+            "t": t,
+            "stuenc": enc,
+        }
+        return bool(enc and self.exam_enc)
 
     # 4.2、课程列表彻底解析失败时把课程页 HTML 落到脚本目录，便于反馈页面结构适配
     @staticmethod
@@ -2827,6 +2920,87 @@ class ChaoXing:
             print("%d. %s" % (index, title))
             courses.append((index, title))
         return courses
+
+    # get_over_courses：列出账号下「已结束」的课程（课程页带「课程已结束」标签的卡片）。
+    # 已结束课程不在正常课程区（#stuNormalCourseListDiv），所以不占 get_course_list/courses
+    # 的 index；章节树也是空的（视频/作业刷不了），但考试入口仍然可用——
+    # 行首数字即 do_over_exam 的 index；同时返回 [(index, 课程名), ...]
+    @classmethod
+    def get_over_courses(cls, username, password):
+        user = cls(username, password)
+        user.login()
+        cards = user.__get_over_course_cards()
+        if not cards:
+            print("📚 没有已结束的课程")
+            return []
+        print("📚 已结束课程（共%d门）:" % len(cards))
+        out = []
+        for index, card in enumerate(cards, 1):
+            print("%d. %s" % (index, card["name"]))
+            out.append((index, card["name"]))
+        return out
+
+    # do_over_exam：刷已结束课程的第 index 门（index 用 get_over_courses 的行首序号）。
+    # 已结束课程只能考不能刷（章节树空），所以这里只跑考试：
+    # 进入课程拿隐藏域参数（enc/examenc 等）-> 考试列表 -> 逐场作答交卷；
+    # 只做「待做/未完成」的考试，已完成/批阅中/未开始的一律跳过（不消耗重考次数）。
+    # no_submit=True 时只作答保存不交卷（答案留在服务端，可自行检查后手动交）
+    @classmethod
+    def do_over_exam(cls, username, password, index, no_submit=False):
+        user = cls(username, password)
+        user.login()
+        user.no_submit = no_submit
+        cards = user.__get_over_course_cards()
+        if not cards:
+            print("❌ 没有已结束的课程")
+            return False
+        try:
+            idx = int(index)
+        except (TypeError, ValueError):
+            print("❌ index 必须是数字（用 get_over_courses 查序号）")
+            return False
+        if not 1 <= idx <= len(cards):
+            print(
+                "❌ index 越界：已结束课程共 %d 门（用 get_over_courses 查序号）"
+                % len(cards)
+            )
+            return False
+        card = cards[idx - 1]
+        print("🚀 已结束课程：%s" % card["name"])
+        if not user.__enter_over_course(card):
+            print("❌ 进入课程失败（拿不到章节页参数），无法考")
+            return False
+        try:
+            exams = user.get_exam_list()
+        except Exception as e:
+            print("✍️ 考试列表获取失败: %s" % type(e).__name__)
+            return False
+        todo = [
+            ex
+            for ex in exams
+            if "未开始" not in ex["status"]
+            and "完成" not in ex["status"]
+            and "批阅" not in ex["status"]
+        ]
+        if not todo:
+            print("✍️ 没有待做的考试")
+            return True
+        print("✍️ 待做考试（共%d场）:" % len(todo))
+        for ex in todo:
+            print("   %s（截止 %s）" % (ex["name"], (ex["deadline"] or "")[:16]))
+        ok = True
+        for ex in todo:
+            print("🚀 进入考试 %s" % ex["name"])
+            try:
+                if not user.finish_exam(
+                    user.courseid, user.clazzid, ex["exam_id"], user.cpi
+                ):
+                    ok = False
+            except Exception as e:
+                # 单场考试意外炸了只放弃这一场，剩余考试继续
+                print("❌ 考试 %s 异常中断: %s: %s" % (ex["name"], type(e).__name__, e))
+                ok = False
+        return ok
 
     # 考试列表 UI：✍️ 标题 + 每场一行 ✅/❌ [examId] 名称（状态/上次成绩[，不满分待重考]，截止 …）；
     # progress 与 main 开头共用，保证两侧输出一致；无考试时不出考试段
