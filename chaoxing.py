@@ -610,6 +610,7 @@ class ChaoXing:
         # 头部 .chapter_head 带课程总进度「已完成任务点: x/y」
         self.chapter_status = {}
         self.chapter_done = set()
+        self.chapter_locked = set()  # 闯关课程里未解锁的章节（任务点数未知，不能报差几个）
         for div in soup.select("div.chapter_item[id^=cur]"):
             cid = div.get("id")[len("cur") :]
             name = div.select_one(".clicktitle").get_text()
@@ -618,6 +619,8 @@ class ChaoXing:
             self.chapter_status[cid] = int(cnt.get("value")) if cnt else 0
             if div.select_one(".catalog_state.icon_yiwanc") is not None:
                 self.chapter_done.add(cid)
+            if div.select_one(".catalog_state.icon-chuangguan") is not None:
+                self.chapter_locked.add(cid)
         head = soup.select_one(".chapter_head")
         m = (
             re.search(r"已完成任务点\D*(\d+)\s*/\s*(\d+)", head.get_text())
@@ -626,17 +629,140 @@ class ChaoXing:
         )
         self.course_pts = (int(m.group(1)), int(m.group(2))) if m else None
 
-    # 重拉章节树（studentcourse 页），刷新每章待完成数和课程总进度（刷完一章后调用）
+    # 重拉章节树（studentcourse 页），刷新每章待完成数和课程总进度（刷完一章后调用）。
+    # enc 会随进入章节刷新，旧 enc 拉 studentcourse 拿回的是「参数验证不通过」空壳，
+    # get_capter_list 会把 capter_list/chapter_status 清空（滚动刷章节就提前收工了）
+    # ——解析不到章节树时重走 stucoursemiddle 换新参数再拉一次
     def refresh_chapter_status(self):
         if self._stu_params is None:
             return
+        response = self.__fetch_chapter_page()
+        soup = BeautifulSoup(response.content, "html.parser")
+        if not soup.select("div.chapter_item[id^=cur]"):
+            self.__renew_stu_params()
+            response = self.__fetch_chapter_page()
+        self.get_capter_list(response)
+
+    def __fetch_chapter_page(self):
         params = dict(self._stu_params, t=str(int(time.time() * 1000)))
-        response = self.__risky_req(
+        return self.__risky_req(
             "GET",
             "https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/studentcourse",
             params=params,
         )
-        self.get_capter_list(response)
+
+    # 重走 stucoursemiddle 刷新课程参数（enc/oldenc/openc/examenc/ut）：
+    # enc 每次进入章节都会重新生成，旧值会「参数验证不通过」
+    def __renew_stu_params(self):
+        r = self.__risky_req(
+            "GET",
+            "https://mooc1.chaoxing.com/visit/stucoursemiddle",
+            params={
+                "courseid": self.courseid,
+                "clazzid": self.clazzid,
+                "cpi": self.cpi,
+                "ismooc2": 1,
+                "v": 2,
+            },
+            headers={"Referer": "https://mooc2-ans.chaoxing.com/"},
+        )
+        soup = BeautifulSoup(r.text, "html.parser")
+
+        def hidden(*names):
+            for el in soup.find_all("input"):
+                if (el.get("id") or "").lower() in names:
+                    value = el.get("value")
+                    if value not in (None, ""):
+                        return value
+            return None
+
+        url_query = {}
+        for u in (getattr(r.request, "url", "") or "", r.url):
+            for key, value in parse_qsl(urlparse(u).query):
+                if value:
+                    url_query.setdefault(key, value)
+
+        def pick(hidden_names, query_names, default=None):
+            return (
+                hidden(*hidden_names)
+                or next((url_query[k] for k in query_names if url_query.get(k)), None)
+                or default
+            )
+
+        ut = pick(("heardut",), ("ut",), "s")
+        t = pick(("t",), ("t",), str(int(time.time() * 1000)))
+        enc = pick(("enc",), ("enc",), "")
+        self.enc = pick(("oldenc",), ("enc",), enc)
+        self.openc = hidden("openc") or ""
+        self.exam_enc = hidden("examenc") or ""
+        self._stu_params = {
+            "courseid": self.courseid,
+            "clazzid": self.clazzid,
+            "cpi": self.cpi,
+            "ut": ut,
+            "t": t,
+            "stuenc": enc,
+        }
+
+    # 5.9、无感进入章节：进入一次章节页（studentstudy + studentstudyAjax），
+    # 不拉任务明细、不输出任何内容。
+    # 闯关课程（章节树带 icon-chuangguan「需完成之前闯关任务点，该章节才能解锁」）
+    # 靠「进入上一章」来解锁下一章——哪怕上一章待完成任务点是 0，不进入一次
+    # 下一章也一直锁着。浏览器进入章节时实际发两条：studentstudy（页面）+
+    # studentstudyAjax（记录学习行为，触发解锁），只发前者实测不解锁
+    def __touch_chapter(self, task_id):
+        try:
+            r = self.__risky_req(
+                "GET",
+                "https://mooc1.chaoxing.com/mycourse/studentstudy",
+                params={
+                    "chapterId": task_id,
+                    "courseId": self.courseid,
+                    "clazzid": self.clazzid,
+                    "cpi": self.cpi,
+                    "enc": self.enc,
+                    "mooc2": "1",
+                    "hidetype": "0",
+                    "openc": self.openc,
+                },
+            )
+            self.__risky_req(
+                "GET",
+                "https://mooc1.chaoxing.com/mooc-ans/mycourse/studentstudyAjax",
+                params={
+                    "courseId": self.courseid,
+                    "clazzid": self.clazzid,
+                    "chapterId": task_id,
+                    "cpi": self.cpi,
+                    "verificationcode": "",
+                    "mooc2": "1",
+                    "toComputer": "false",
+                    "microTopicId": "0",
+                    "editorPreview": "0",
+                    "isPreviewVideo": "false",
+                    "videoWidth": "0",
+                    "videoHeight": "0",
+                    "targetVideoJobId": "",
+                    "cardIndex": "0",
+                },
+                headers={
+                    "Referer": r.url,
+                    "X-Requested-With": "XMLHttpRequest",
+                },
+            )
+        except Exception:
+            # 进入失败不打断流程：下一章本来也可能已经解锁
+            pass
+
+    # 5.95、进入章节并拉任务数据：先 studentstudy + studentstudyAjax（进入即
+    # 解锁下一章），再走 __get_marg 拿本章附件。章节未开放（还锁着）返回 None。
+    # 纯无感：不输出任何内容，刷不刷由调用方按附件状态决定
+    def __enter_and_get_marg(self, task_id):
+        try:
+            self.__touch_chapter(task_id)
+            return self.__get_marg(task_id)
+        except Exception:
+            return None
 
     # 6、章节页获取源数据（studentstudy -> cards，cards 页面里带 mArg 任务数据）
     # num 是卡序号：一个章节可能多卡（如 num=0 视频卡、num=1 测验卡），每卡一份 mArg
@@ -675,9 +801,11 @@ class ChaoXing:
 
     # 9010 风控拦截判定：只认强特征，不再裸判 "9010" 子串。
     #   1) HTTP 202：超星风控拦截的标准状态码（正常业务页/接口实测都是 200）；
-    #   2) 正文带验证码提交入口 processVerify 或滑块 captchaId：9010 拦截页独有，
-    #      正常页（space/index、课程页、章节页）实测都不含；
-    #   3) 明确的错误码形态（code/status/msg 后紧跟 9010）。
+    #   2) 滑块 captchaId；
+    #   3) processVerify 只在小页面算：正常章节页（studentstudy 148KB）的 JS 里
+    #      也有 "processVerify.ac"（发布笔记失败弹验证码的通用代码），裸判会把
+    #      每次进章节都误判成风控、一直空转过码；真拦截页只有几 KB；
+    #   4) 明确的错误码形态（code/status/msg 后紧跟 9010）。
     # 以前 `"9010" in response.text` 一刀切：正常页面里的资源版本号/课程 id/
     # 时间戳常含这串数字，会被误判成风控 —— 然后去拉验证码图 404、判「风控已
     # 自行解除」、重发又命中 9010，终端上就成了「一直循环说风控又自行解除」。
@@ -686,7 +814,7 @@ class ChaoXing:
         text = response.text or ""
         if response.status_code == 202:
             return True
-        if "processVerify" in text:
+        if "processVerify" in text and len(text) < 20000:
             return True
         if re.search(r'captchaId["\'\s=:]+([a-f0-9]{16,})', text, re.I):
             return True
@@ -1075,8 +1203,12 @@ class ChaoXing:
             print("❌📺%s 取不到视频时长，跳过" % title)
             return False
         print("📺%s 开始观看 %s" % (title, self.__fmt_dur(duration)))
-        # 从服务端记录的播放位置续播（playTime 原生是毫秒）；已到片尾说明上次没判过，从头再来
-        played_from = self.__played_seconds(status.get("playTime"), duration)
+        # 从服务端记录的位置续播：mArg 附件里的 playTime（毫秒）才是权威进度——
+        # status 接口根本不返回 playTime（以前从 status 取永远是 0，每次都从头播），
+        # status 里的 playTime 只作兜底；已到片尾说明上次没判过，从头再来
+        played_from = self.__played_seconds(
+            attachment.get("playTime") or status.get("playTime"), duration
+        )
         if played_from >= duration:
             played_from = 0
         if played_from:
@@ -2869,17 +3001,28 @@ class ChaoXing:
         print("❌ 交卷未成功: %s" % msg)
         return False
 
-    # 统一章节行：✅/❌ + 章节名 + （已完成 / 差 N 个任务点）；progress 带 id，main 不带
+    # 统一章节行：按网页端真实状态分三种——
+    #   icon_yiwanc（打钩「已完成」）           -> ✅ 已完成
+    #   icon-chuangguan（「需完成之前闯关任务点」）-> 🔒 未解锁
+    #   其余                                   -> ❌ 差 N 个任务点（N=0 表示无任务点但未完成）
+    # 差 0 个任务点不等于已完成：网页上「已完成」有独立的打钩状态，
+    # 未打钩的 0 任务点章节还得按顺序进入一次才会解锁下一章
     def __chapter_line(self, task_id, name, cnt, with_id=True):
         head = "[%s] " % task_id if with_id else ""
-        tail = "已完成" if cnt == 0 else "差 %d 个任务点" % cnt
-        return "%s %s%s（%s）" % ("✅" if cnt == 0 else "❌", head, name, tail)
+        key = str(task_id)
+        if key in getattr(self, "chapter_locked", set()):
+            return "🔒 %s%s（未解锁）" % (head, name)
+        if key in getattr(self, "chapter_done", set()):
+            return "✅ %s%s（已完成）" % (head, name)
+        return "❌ %s%s（差 %d 个任务点）" % (head, name, cnt)
 
     # 26、查课程完成进度：show_details=False 列章节名+作业名（作业只列有什么，
     # 不带完成度状态，快速看结构）；
     # True 带任务点状态、总进度条、作业完成度列表和考试列表（main 固定此详细输出）。
     # 全部数据来自章节树（studentcourse 页一次请求全有，零逐章请求）：
-    # 无待完成→✅，待完成→❌，括号里统一「差 N 个任务点」且各列上下对齐；
+    # 章节行按网页端状态分三种：已完成(icon_yiwanc)→✅、未解锁(icon-chuangguan)→🔒、
+    # 其余→❌ 差 N 个任务点（差 0 个也算 ❌：网页上没打钩就还没完事），
+    # 括号里统一「差 N 个任务点」且各列上下对齐；
     # 总进度条用页面头部「已完成任务点: x/y」
     @classmethod
     def progress(cls, username, password, index, show_details=False):
@@ -3564,36 +3707,42 @@ class ChaoXing:
 
         # 实时任务点计数以章节树基线初始化，任务点完成时在 finish_* 内部+1并即时输出进度条
         user.pts_done, user.pts_all = user.course_pts or (0, 0)
-        targets = []
         # 章节进度概览（课程名/章节行/进度条/考试列表/开始行）只在正常全刷出；
         # chapter_id 单刷点名做某章，直接进章节干活，不出章节进度
         overview = chapter_id is None
         if overview:
             print("🚀 当前课程：%s" % user.course_name)
             print("📚 课程章节列表（共%d章）:" % len(user.capter_list))
-        for task_id, name in user.capter_list:
-            if chapter_id is not None and str(task_id) != str(chapter_id):
-                continue
-            cnt = user.chapter_status.get(str(task_id), 0)
-            if overview:
-                print(user.__chapter_line(task_id, name, cnt))
-            if cnt == 0:
-                continue
-            targets.append((task_id, name))
-        if overview:
+            for task_id, name in user.capter_list:
+                print(
+                    user.__chapter_line(
+                        task_id, name, user.chapter_status.get(str(task_id), 0)
+                    )
+                )
             print(user.__progress_bar(user.pts_done, user.pts_all))
             user.__print_exam_list()
-            if targets:
-                print("开始刷剩余%d章..." % len(targets))
 
-        for task_id, name in targets:
-            print("👤 当前用户：%s" % (user.realname or user.username))
-            print("🚀 进入章节 %s" % name)
+        # 逐章推进（按章节顺序）：已完成的章直接跳过（不会挡闯关解锁，省请求）；
+        # 其余章进入一次（studentstudy + studentstudyAjax，进入即解锁下一章）后
+        # 直接看该章附件——解锁后的任务点数以章节实际附件为准，不反复重拉整棵
+        # 章节树；章节未开放（还锁着）静默跳过，进了但没任务的只报「进入章节」
+        for task_id, name in user.capter_list:
+            if task_id in getattr(user, "chapter_done", set()):
+                continue
+            if chapter_id is not None and str(task_id) != str(chapter_id):
+                continue
             try:
-                vids, docs, quizzes = user.__split_tasks(user.__get_marg(task_id))
-                if not vids and not docs and not quizzes:
-                    print("   ➖ 无任务")
-                    continue
+                marg = user.__enter_and_get_marg(task_id)
+            except Exception as e:
+                print(
+                    "   ❌ 章节进入异常（跳到下一章）: %s: %s"
+                    % (type(e).__name__, e)
+                )
+                continue
+            if marg is None:
+                continue  # 章节未开放（还没解锁），静默跳过
+            try:
+                vids, docs, quizzes = user.__split_tasks(marg)
                 watch_pending = mode in ("all", "watch", "course") and any(
                     not a.get("isPassed") for a in vids
                 )
@@ -3604,13 +3753,18 @@ class ChaoXing:
                     a.get("job") is True for a in quizzes
                 )
                 if mode != "all":
-                    # 非 all 模式总进度只统计对应类型任务点，进章后把该章总数累计进基线
-                    # （完成数由任务点完成时即时+1，这里不再累计）
+                    # 非 all 模式总进度只统计对应类型任务点，进章后把该章总数
+                    # 累计进基线（完成数由任务点完成时即时+1，这里不再累计）
                     _, n_all = user.__count_pts(vids, docs, quizzes, mode)
                     user.pts_all += n_all
                 if not watch_pending and not doc_pending and not quiz_pending:
-                    print("   （无待完成任务，跳过）")
+                    # 已经进去了（touch 解锁了下一章）但本章没任务：只报进入，
+                    # 不输出任务清单
+                    print("👤 当前用户：%s" % (user.realname or user.username))
+                    print("🚀 进入章节 %s" % name)
                     continue
+                print("👤 当前用户：%s" % (user.realname or user.username))
+                print("🚀 进入章节 %s" % name)
                 print("   📋 任务清单：")
                 print(user.__task_list_line(vids, docs, quizzes, mode))
                 if watch_pending:
@@ -3626,24 +3780,6 @@ class ChaoXing:
                     "   ❌ 章节任务异常中断（跳到下一章）: %s: %s"
                     % (type(e).__name__, e)
                 )
-                continue
-            # 刷完重拉服务端最新状态校正实时计数：all 模式重拉章节树头部基线（权威值）；
-            # 非 all 模式任务点完成时已即时+1，无需再拉
-            pts_before = (user.pts_done, user.pts_all)
-            try:
-                if mode == "all":
-                    time.sleep(1)  # 服务端落库延迟，立即重拉可能还是旧值
-                    user.refresh_chapter_status()
-                    if user.course_pts:
-                        srv_done, user.pts_all = user.course_pts
-                        # done 只增不减：含简答题的测验提交后要等老师批阅，批阅前服务端
-                        # 不计完成，权威值会小于本地实时计数，直接采纳会让进度条倒退
-                        user.pts_done = max(user.pts_done, srv_done)
-            except Exception as e:
-                print("   ⚠️ 进度刷新失败: %s: %s" % (type(e).__name__, e))
-            if (user.pts_done, user.pts_all) != pts_before:
-                # 权威值与本地实时计数有偏差（如服务端异步补录）才补一条进度条，一致则不重复输出
-                print(user.__progress_bar(user.pts_done, user.pts_all))
 
         # 章节完处理考试（all 模式全流程；course/watch/test 只管章节；
         # 作业不进全刷，仅 mode='homework' 单独跑）
